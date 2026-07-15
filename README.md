@@ -118,6 +118,3 @@ db/
 
 MVP — functional prompt creation, variable injection, auto-free and manual model selection, streaming responses, and metrics. Single-user scope, no team features.
 
-## License
-
-MIT
