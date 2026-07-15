@@ -124,199 +124,212 @@ export async function POST(
     params: Promise<{ runId: string; responseId: string }>;
   }
 ) {
-  const { runId, responseId } = await params;
+  try {
+    const { runId, responseId } = await params;
 
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
 
-  if (!user) {
-    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
-  }
+    if (!user) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+    }
 
-  // Verify run belongs to user
-  const { data: run } = await supabase
-    .from("prompt_runs")
-    .select("id, user_id")
-    .eq("id", runId)
-    .eq("user_id", user.id)
-    .single();
+    // Verify run belongs to user
+    const { data: run } = await supabase
+      .from("prompt_runs")
+      .select("id, user_id")
+      .eq("id", runId)
+      .eq("user_id", user.id)
+      .single();
 
-  if (!run) {
-    return NextResponse.json({ error: "Run not found" }, { status: 404 });
-  }
+    if (!run) {
+      return NextResponse.json({ error: "Run not found" }, { status: 404 });
+    }
 
-  // Verify response belongs to this run
-  const { data: response } = await supabase
-    .from("model_responses")
-    .select("id, model_id, run_id")
-    .eq("id", responseId)
-    .eq("run_id", runId)
-    .single();
+    // Verify response belongs to this run
+    const { data: response } = await supabase
+      .from("model_responses")
+      .select("id, model_id, run_id")
+      .eq("id", responseId)
+      .eq("run_id", runId)
+      .single();
 
-  if (!response) {
-    return NextResponse.json({ error: "Response not found" }, { status: 404 });
-  }
+    if (!response) {
+      return NextResponse.json({ error: "Response not found" }, { status: 404 });
+    }
 
-  // Get stream parameters from request body
-  const body = await request.json();
-  const { systemPrompt, userPrompt, temperature, maxTokens, fallbackModels } = body as {
-    systemPrompt?: string;
-    userPrompt: string;
-    temperature: number;
-    maxTokens: number;
-    fallbackModels?: string[];
-  };
+    // Get stream parameters from request body
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Invalid JSON in request body" },
+        { status: 400 }
+      );
+    }
 
-  // Get API key
-  const apiKey = await getDecryptedApiKey();
-  if (!apiKey) {
-    return NextResponse.json({ error: "API key not configured" }, { status: 400 });
-  }
+    const { systemPrompt, userPrompt, temperature, maxTokens, fallbackModels } = body as {
+      systemPrompt?: string;
+      userPrompt: string;
+      temperature: number;
+      maxTokens: number;
+      fallbackModels?: string[];
+    };
 
-  // Build messages
-  const messages: Array<{ role: string; content: string }> = [];
-  if (systemPrompt) {
-    messages.push({ role: "system", content: systemPrompt });
-  }
-  messages.push({ role: "user", content: userPrompt });
+    // Get API key
+    const apiKey = await getDecryptedApiKey();
+    if (!apiKey) {
+      return NextResponse.json({ error: "API key not configured" }, { status: 400 });
+    }
 
-  // Create AbortController for cancellation
-  const controller = new AbortController();
-  request.signal.addEventListener("abort", () => controller.abort());
+    // Build messages
+    const messages: Array<{ role: string; content: string }> = [];
+    if (systemPrompt) {
+      messages.push({ role: "system", content: systemPrompt });
+    }
+    messages.push({ role: "user", content: userPrompt });
 
-  const startTime = Date.now();
-  const admin = createAdminClient();
+    // Create AbortController for cancellation
+    const controller = new AbortController();
+    request.signal.addEventListener("abort", () => controller.abort());
 
-  // Try the primary model first
-  const modelsToTry = [response.model_id, ...(fallbackModels ?? [])];
-  let result: Awaited<ReturnType<typeof streamFromModel>> | null = null;
+    const startTime = Date.now();
+    const admin = createAdminClient();
 
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const modelId = modelsToTry[i];
+    // Try the primary model first
+    const modelsToTry = [response.model_id, ...(fallbackModels ?? [])];
+    let result: Awaited<ReturnType<typeof streamFromModel>> | null = null;
 
-    result = await streamFromModel(
-      modelId,
-      messages,
-      apiKey,
-      temperature,
-      maxTokens,
-      controller.signal
-    ).catch((err: unknown) => {
-      if (err instanceof Error && err.name === "AbortError") {
-        return { responseText: "", resolvedModelId: null, usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0 }, firstTokenTime: null, error: "Generation cancelled" };
+    for (let i = 0; i < modelsToTry.length; i++) {
+      const modelId = modelsToTry[i];
+
+      result = await streamFromModel(
+        modelId,
+        messages,
+        apiKey,
+        temperature,
+        maxTokens,
+        controller.signal
+      ).catch((err: unknown) => {
+        if (err instanceof Error && err.name === "AbortError") {
+          return { responseText: "", resolvedModelId: null, usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0 }, firstTokenTime: null, error: "Generation cancelled" };
+        }
+        return { responseText: "", resolvedModelId: null, usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0 }, firstTokenTime: null, error: err instanceof Error ? err.message : "Unknown error" };
+      });
+
+      // If there's an error (not empty response), stop retrying
+      if (result.error) {
+        break;
       }
-      return { responseText: "", resolvedModelId: null, usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0 }, firstTokenTime: null, error: err instanceof Error ? err.message : "Unknown error" };
-    });
 
-    // If there's an error (not empty response), stop retrying
+      // If we got content, this model worked
+      if (result.responseText.trim().length > 0) {
+        break;
+      }
+
+      // Empty response — try next fallback model if available
+      if (i < modelsToTry.length - 1) {
+        await admin
+          .from("model_responses")
+          .update({ model_id: modelsToTry[i + 1] })
+          .eq("id", responseId);
+        response.model_id = modelsToTry[i + 1];
+      }
+    }
+
+    if (!result) {
+      return NextResponse.json({ error: "No stream result" }, { status: 500 });
+    }
+
+    const latencyMs = Date.now() - startTime;
+
     if (result.error) {
-      break;
-    }
-
-    // If we got content, this model worked
-    if (result.responseText.trim().length > 0) {
-      break;
-    }
-
-    // Empty response — try next fallback model if available
-    if (i < modelsToTry.length - 1) {
-      // Update the model_id in DB to reflect the fallback
       await admin
         .from("model_responses")
-        .update({ model_id: modelsToTry[i + 1] })
+        .update({
+          response_text: result.responseText,
+          status: "error",
+          error_message: result.error,
+          latency_ms: latencyMs,
+          ttft_ms: result.firstTokenTime !== null ? result.firstTokenTime - startTime : 0,
+          resolved_model_id: result.resolvedModelId,
+        })
         .eq("id", responseId);
-      response.model_id = modelsToTry[i + 1];
+
+      await updateRunStatus(runId);
+
+      return new Response(
+        JSON.stringify({ type: "error", message: result.error }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
     }
-  }
 
-  if (!result) {
-    return NextResponse.json({ error: "No stream result" }, { status: 500 });
-  }
-
-  const latencyMs = Date.now() - startTime;
-
-  if (result.error) {
+    // Success — finalize the response
     await admin
       .from("model_responses")
       .update({
         response_text: result.responseText,
-        status: "error",
-        error_message: result.error,
+        tokens_input: result.usage.prompt_tokens,
+        tokens_output: result.usage.completion_tokens,
         latency_ms: latencyMs,
         ttft_ms: result.firstTokenTime !== null ? result.firstTokenTime - startTime : 0,
+        cost_usd: result.usage.cost,
         resolved_model_id: result.resolvedModelId,
+        status: "completed",
       })
       .eq("id", responseId);
 
     await updateRunStatus(runId);
 
-    return new Response(
-      JSON.stringify({ type: "error", message: result.error }),
-      { status: 200, headers: { "Content-Type": "application/json" } }
-    );
-  }
+    // Stream events back to client
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      start(ctrl) {
+        if (result!.responseText.length > 0) {
+          ctrl.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ type: "token", content: result!.responseText })}\n\n`
+            )
+          );
+        }
 
-  // Success — finalize the response
-  await admin
-    .from("model_responses")
-    .update({
-      response_text: result.responseText,
-      tokens_input: result.usage.prompt_tokens,
-      tokens_output: result.usage.completion_tokens,
-      latency_ms: latencyMs,
-      ttft_ms: result.firstTokenTime !== null ? result.firstTokenTime - startTime : 0,
-      cost_usd: result.usage.cost,
-      resolved_model_id: result.resolvedModelId,
-      status: "completed",
-    })
-    .eq("id", responseId);
-
-  await updateRunStatus(runId);
-
-  // Stream events back to client
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream({
-    start(ctrl) {
-      // Send the accumulated text as tokens
-      if (result!.responseText.length > 0) {
         ctrl.enqueue(
           encoder.encode(
-            `data: ${JSON.stringify({ type: "token", content: result!.responseText })}\n\n`
+            `data: ${JSON.stringify({
+              type: "usage",
+              promptTokens: result!.usage.prompt_tokens,
+              completionTokens: result!.usage.completion_tokens,
+              totalTokens: result!.usage.total_tokens,
+              cost: result!.usage.cost,
+              latencyMs,
+              ttftMs: result!.firstTokenTime !== null ? result!.firstTokenTime - startTime : 0,
+            })}\n\n`
           )
         );
-      }
 
-      ctrl.enqueue(
-        encoder.encode(
-          `data: ${JSON.stringify({
-            type: "usage",
-            promptTokens: result!.usage.prompt_tokens,
-            completionTokens: result!.usage.completion_tokens,
-            totalTokens: result!.usage.total_tokens,
-            cost: result!.usage.cost,
-            latencyMs,
-            ttftMs: result!.firstTokenTime !== null ? result!.firstTokenTime - startTime : 0,
-          })}\n\n`
-        )
-      );
+        ctrl.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ type: "completed" })}\n\n`)
+        );
 
-      ctrl.enqueue(
-        encoder.encode(`data: ${JSON.stringify({ type: "completed" })}\n\n`)
-      );
+        ctrl.close();
+      },
+    });
 
-      ctrl.close();
-    },
-  });
-
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-    },
-  });
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      },
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Internal server error";
+    return NextResponse.json({ error: message }, { status: 500 });
+  }
 }
 
 async function updateRunStatus(runId: string) {

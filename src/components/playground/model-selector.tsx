@@ -39,7 +39,13 @@ export function ModelSelector({ selected, onChange }: ModelSelectorProps) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error ?? "Failed to load models");
       }
-      const data = await res.json();
+      const text = await res.text();
+      let data: { models?: ModelOption[] };
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new Error("Invalid response from server");
+      }
       setModels(data.models ?? []);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load models");

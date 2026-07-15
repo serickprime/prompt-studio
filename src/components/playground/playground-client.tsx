@@ -162,11 +162,35 @@ export function PlaygroundClient({ prompt, version }: PlaygroundClientProps) {
       });
 
       if (!runRes.ok) {
-        const err = await runRes.json();
-        throw new Error(err.error ?? "Failed to start run");
+        const text = await runRes.text().catch(() => "");
+        let msg = "Failed to start run";
+        if (text) {
+          try {
+            const err = JSON.parse(text);
+            msg = err.error ?? msg;
+          } catch {
+            msg = text.slice(0, 200) || msg;
+          }
+        }
+        throw new Error(msg);
       }
 
-      const runData = await runRes.json();
+      const runText = await runRes.text();
+      let runData: {
+        runId: string;
+        responses: Array<{ responseId: string; modelId: string }>;
+        resolvedSystem?: string;
+        resolvedUser: string;
+        temperature: number;
+        maxTokens: number;
+        modelMode: string;
+        fallbackModels?: string[];
+      };
+      try {
+        runData = JSON.parse(runText);
+      } catch {
+        throw new Error("Invalid response from server. Please try again.");
+      }
 
       // 2. Initialize response panels
       const initialResponses: ResponseState[] = runData.responses.map(
