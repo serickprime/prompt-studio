@@ -63,7 +63,7 @@ export async function saveApiKey(
   const testResult = await testApiKey(apiKey);
   if (!testResult.ok) return { ok: false, error: testResult.error };
 
-  // Encrypt
+  // encryptSecret now returns hex-encoded strings ready for Supabase bytea columns
   const { encryptedValue, iv, authTag } = encryptSecret(apiKey);
   const keyHint = apiKey.slice(-4);
 
@@ -162,20 +162,29 @@ export async function getDecryptedApiKey(): Promise<string | null> {
 
   if (!data) return null;
 
-  return decryptSecret(
-    Buffer.from(data.encrypted_value),
-    Buffer.from(data.iv),
-    Buffer.from(data.auth_tag)
-  );
+  try {
+    return decryptSecret(data.encrypted_value, data.iv, data.auth_tag);
+  } catch {
+    throw new Error(
+      "The encryption key has changed or the saved API key is corrupted. Remove the saved key and add it again."
+    );
+  }
 }
 
 export async function testConnection(): Promise<{
   ok: boolean;
   error?: string;
 }> {
-  const apiKey = await getDecryptedApiKey();
-  if (!apiKey) {
-    return { ok: false, error: "No API key saved" };
+  try {
+    const apiKey = await getDecryptedApiKey();
+    if (!apiKey) {
+      return { ok: false, error: "No API key saved" };
+    }
+    return testApiKey(apiKey);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Failed to decrypt API key",
+    };
   }
-  return testApiKey(apiKey);
 }
