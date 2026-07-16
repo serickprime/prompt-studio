@@ -245,6 +245,49 @@ export function PlaygroundClient({ prompt, version, onRunComplete }: PlaygroundC
               }
             );
 
+            if (!streamRes.ok) {
+              let errMsg = "Stream request failed";
+              const errText = await streamRes.text().catch(() => "");
+              if (errText) {
+                try {
+                  const errJson = JSON.parse(errText) as { error?: string };
+                  errMsg = errJson.error ?? errMsg;
+                } catch {
+                  errMsg = errText.slice(0, 200) || errMsg;
+                }
+              }
+              setResponses((prev) =>
+                prev.map((p, i) =>
+                  i === index
+                    ? { ...p, status: "error", errorMessage: errMsg }
+                    : p
+                )
+              );
+              return;
+            }
+
+            const contentType = streamRes.headers.get("content-type") ?? "";
+            if (!contentType.includes("text/event-stream") && !contentType.includes("text/plain") && !contentType.includes("application/octet-stream")) {
+              const errText = await streamRes.text().catch(() => "");
+              let errMsg = "Unexpected response from server";
+              if (errText) {
+                try {
+                  const errJson = JSON.parse(errText) as { error?: string };
+                  errMsg = errJson.error ?? errMsg;
+                } catch {
+                  errMsg = errText.slice(0, 200) || errMsg;
+                }
+              }
+              setResponses((prev) =>
+                prev.map((p, i) =>
+                  i === index
+                    ? { ...p, status: "error", errorMessage: errMsg }
+                    : p
+                )
+              );
+              return;
+            }
+
             const reader = streamRes.body?.getReader();
             if (!reader) throw new Error("No stream reader");
 
@@ -392,7 +435,7 @@ export function PlaygroundClient({ prompt, version, onRunComplete }: PlaygroundC
   }
 
   return (
-    <div className="flex flex-col lg:flex-row gap-6 h-full">
+    <div className="flex flex-col gap-4 lg:gap-6 lg:flex-row h-full">
       {/* Left column — Editors */}
       <div className="flex flex-col gap-4 lg:w-[420px] shrink-0">
         <PromptEditor

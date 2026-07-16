@@ -72,7 +72,7 @@ export function ResponsePanel({
       </div>
 
       {/* Content */}
-      <div className="flex-1 overflow-y-auto p-3 min-h-[80px] max-h-[400px]">
+      <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 min-h-[80px] max-h-[400px]">
         {status === "waiting" && (
           <p className="text-xs text-muted-foreground/50 italic">
             Waiting to start...

@@ -3,118 +3,23 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getDecryptedApiKey } from "@/lib/secrets/actions";
 
-async function streamFromModel(
-  modelId: string,
-  messages: Array<{ role: string; content: string }>,
-  apiKey: string,
-  temperature: number,
-  maxTokens: number,
-  signal: AbortSignal
-): Promise<{ responseText: string; resolvedModelId: string | null; usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cost: number }; firstTokenTime: number | null; error: string | null }> {
-  let firstTokenTime: number | null = null;
-  let responseText = "";
-  let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0 };
-  let resolvedModelId: string | null = null;
+const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 
-  const orResponse = await fetch(
-    "https://openrouter.ai/api/v1/chat/completions",
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://prompt-studio.app",
-        "X-Title": "Prompt Studio",
-      },
-      body: JSON.stringify({
-        model: modelId,
-        messages,
-        temperature,
-        max_tokens: maxTokens,
-        stream: true,
-      }),
-      signal,
-    }
-  );
-
-  if (!orResponse.ok) {
-    const errorBody = await orResponse.json().catch(() => ({}));
-    const errRec = errorBody as Record<string, unknown>;
-    const errObj = errRec.error as Record<string, unknown> | undefined;
-    const errorMessage =
-      (errObj?.message as string) ??
-      (errRec.message as string) ??
-      `OpenRouter error (HTTP ${orResponse.status})`;
-    return { responseText, resolvedModelId, usage, firstTokenTime, error: errorMessage };
-  }
-
-  const reader = orResponse.body?.getReader();
-  if (!reader) {
-    return { responseText, resolvedModelId, usage, firstTokenTime, error: "No response body" };
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith(":")) continue;
-
-      if (trimmed === "data: [DONE]") {
-        return { responseText, resolvedModelId, usage, firstTokenTime, error: null };
-      }
-
-      if (trimmed.startsWith("data: ")) {
-        const payload = trimmed.slice(6);
-        try {
-          const parsed = JSON.parse(payload) as Record<string, unknown>;
-
-          if (!resolvedModelId && parsed.model) {
-            resolvedModelId = parsed.model as string;
-          }
-
-          const choice = (parsed.choices as Array<Record<string, unknown>>)?.[0];
-          const delta = choice?.delta as Record<string, unknown> | undefined;
-          const content = delta?.content as string | undefined;
-
-          if (content) {
-            if (firstTokenTime === null) firstTokenTime = Date.now();
-            responseText += content;
-          }
-
-          const chunkUsage = parsed.usage as Record<string, number> | undefined;
-          if (chunkUsage) {
-            usage = {
-              prompt_tokens: chunkUsage.prompt_tokens ?? usage.prompt_tokens,
-              completion_tokens: chunkUsage.completion_tokens ?? usage.completion_tokens,
-              total_tokens: chunkUsage.total_tokens ?? usage.total_tokens,
-              cost: (parsed.cost as number) ?? usage.cost,
-            };
-          }
-
-          const error = parsed.error as Record<string, unknown> | undefined;
-          if (error) {
-            const errMsg = (error.message as string) ?? "Stream error";
-            return { responseText, resolvedModelId, usage, firstTokenTime, error: errMsg };
-          }
-        } catch {
-          // Skip malformed JSON
-        }
-      }
-    }
-  }
-
-  return { responseText, resolvedModelId, usage, firstTokenTime, error: null };
+function isRetryableError(status: number | null): boolean {
+  if (status === 429) return true;
+  if (status !== null && status >= 500) return true;
+  return false;
 }
 
+function sanitizeError(message: string): string {
+  if (message.includes("API key")) return "Invalid API key. Check your OpenRouter key in Settings.";
+  if (message.includes("quota") || message.includes("credit")) return "Insufficient credits. Add funds to your OpenRouter account.";
+  if (message.includes("rate limit")) return "Rate limited by OpenRouter. Try again in a moment.";
+  if (message.includes("not found") || message.includes("does not exist")) return "Model not found or no longer available.";
+  if (message.includes("cancelled") || message.includes("AbortError")) return "Generation cancelled.";
+  if (message.length > 200) return "An error occurred during generation. Try a different model.";
+  return message;
+}
 
 export async function POST(
   request: Request,
@@ -136,7 +41,6 @@ export async function POST(
       return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
 
-    // Verify run belongs to user
     const { data: run } = await supabase
       .from("prompt_runs")
       .select("id, user_id")
@@ -148,7 +52,6 @@ export async function POST(
       return NextResponse.json({ error: "Run not found" }, { status: 404 });
     }
 
-    // Verify response belongs to this run
     const { data: response } = await supabase
       .from("model_responses")
       .select("id, model_id, run_id")
@@ -160,7 +63,6 @@ export async function POST(
       return NextResponse.json({ error: "Response not found" }, { status: 404 });
     }
 
-    // Get stream parameters from request body
     let body: unknown;
     try {
       body = await request.json();
@@ -179,140 +81,263 @@ export async function POST(
       fallbackModels?: string[];
     };
 
-    // Get API key
+    if (!userPrompt) {
+      return NextResponse.json({ error: "userPrompt is required" }, { status: 400 });
+    }
+
     const apiKey = await getDecryptedApiKey();
     if (!apiKey) {
       return NextResponse.json({ error: "API key not configured" }, { status: 400 });
     }
 
-    // Build messages
     const messages: Array<{ role: string; content: string }> = [];
     if (systemPrompt) {
       messages.push({ role: "system", content: systemPrompt });
     }
     messages.push({ role: "user", content: userPrompt });
 
-    // Create AbortController for cancellation
     const controller = new AbortController();
     request.signal.addEventListener("abort", () => controller.abort());
 
     const startTime = Date.now();
     const admin = createAdminClient();
-
-    // Try the primary model first
-    const modelsToTry = [response.model_id, ...(fallbackModels ?? [])];
-    let result: Awaited<ReturnType<typeof streamFromModel>> | null = null;
-
-    for (let i = 0; i < modelsToTry.length; i++) {
-      const modelId = modelsToTry[i];
-
-      result = await streamFromModel(
-        modelId,
-        messages,
-        apiKey,
-        temperature,
-        maxTokens,
-        controller.signal
-      ).catch((err: unknown) => {
-        if (err instanceof Error && err.name === "AbortError") {
-          return { responseText: "", resolvedModelId: null, usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0 }, firstTokenTime: null, error: "Generation cancelled" };
-        }
-        return { responseText: "", resolvedModelId: null, usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0 }, firstTokenTime: null, error: err instanceof Error ? err.message : "Unknown error" };
-      });
-
-      // If there's an error (not empty response), stop retrying
-      if (result.error) {
-        break;
-      }
-
-      // If we got content, this model worked
-      if (result.responseText.trim().length > 0) {
-        break;
-      }
-
-      // Empty response — try next fallback model if available
-      if (i < modelsToTry.length - 1) {
-        await admin
-          .from("model_responses")
-          .update({ model_id: modelsToTry[i + 1] })
-          .eq("id", responseId);
-        response.model_id = modelsToTry[i + 1];
-      }
-    }
-
-    if (!result) {
-      return NextResponse.json({ error: "No stream result" }, { status: 500 });
-    }
-
-    const latencyMs = Date.now() - startTime;
-
-    if (result.error) {
-      await admin
-        .from("model_responses")
-        .update({
-          response_text: result.responseText,
-          status: "error",
-          error_message: result.error,
-          latency_ms: latencyMs,
-          ttft_ms: result.firstTokenTime !== null ? result.firstTokenTime - startTime : 0,
-          resolved_model_id: result.resolvedModelId,
-        })
-        .eq("id", responseId);
-
-      await updateRunStatus(runId);
-
-      return new Response(
-        JSON.stringify({ type: "error", message: result.error }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      );
-    }
-
-    // Success — finalize the response
-    await admin
-      .from("model_responses")
-      .update({
-        response_text: result.responseText,
-        tokens_input: result.usage.prompt_tokens,
-        tokens_output: result.usage.completion_tokens,
-        latency_ms: latencyMs,
-        ttft_ms: result.firstTokenTime !== null ? result.firstTokenTime - startTime : 0,
-        cost_usd: result.usage.cost,
-        resolved_model_id: result.resolvedModelId,
-        status: "completed",
-      })
-      .eq("id", responseId);
-
-    await updateRunStatus(runId);
-
-    // Stream events back to client
     const encoder = new TextEncoder();
+
+    const modelsToTry = [response.model_id, ...(fallbackModels ?? [])];
+
     const stream = new ReadableStream({
-      start(ctrl) {
-        if (result!.responseText.length > 0) {
+      async start(ctrl) {
+        let responseText = "";
+        let resolvedModelId: string | null = null;
+        let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0 };
+        let firstTokenTime: number | null = null;
+        let finalError: string | null = null;
+
+        for (let i = 0; i < modelsToTry.length; i++) {
+          const modelId = modelsToTry[i];
+          let attemptFirstTokenTime: number | null = null;
+          let attemptText = "";
+          let attemptResolvedModelId: string | null = null;
+          let attemptUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0 };
+
+          try {
+            const orResponse = await fetch(OPENROUTER_URL, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${apiKey}`,
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://prompt-studio.app",
+                "X-Title": "Prompt Studio",
+              },
+              body: JSON.stringify({
+                model: modelId,
+                messages,
+                temperature,
+                max_tokens: maxTokens,
+                stream: true,
+              }),
+              signal: controller.signal,
+            });
+
+            if (!orResponse.ok) {
+              const errorBody = await orResponse.json().catch(() => ({}));
+              const errRec = errorBody as Record<string, unknown>;
+              const errObj = errRec.error as Record<string, unknown> | undefined;
+              const errorMessage =
+                (errObj?.message as string) ??
+                (errRec.message as string) ??
+                `OpenRouter error (HTTP ${orResponse.status})`;
+
+              const shouldRetry = isRetryableError(orResponse.status) || attemptText.trim().length === 0;
+              if (shouldRetry && i < modelsToTry.length - 1) {
+                if (i < modelsToTry.length - 1) {
+                  await admin
+                    .from("model_responses")
+                    .update({ model_id: modelsToTry[i + 1] })
+                    .eq("id", responseId);
+                  response.model_id = modelsToTry[i + 1];
+                }
+                continue;
+              }
+
+              finalError = sanitizeError(errorMessage);
+              break;
+            }
+
+            const reader = orResponse.body?.getReader();
+            if (!reader) {
+              finalError = "No response body from model";
+              break;
+            }
+
+            const decoder = new TextDecoder();
+            let buffer = "";
+            let gotContent = false;
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split("\n");
+              buffer = lines.pop() ?? "";
+
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed || trimmed.startsWith(":")) continue;
+
+                if (trimmed === "data: [DONE]") {
+                  break;
+                }
+
+                if (trimmed.startsWith("data: ")) {
+                  const payload = trimmed.slice(6);
+                  try {
+                    const parsed = JSON.parse(payload) as Record<string, unknown>;
+
+                    if (!attemptResolvedModelId && parsed.model) {
+                      attemptResolvedModelId = parsed.model as string;
+                    }
+
+                    const choice = (parsed.choices as Array<Record<string, unknown>>)?.[0];
+                    const delta = choice?.delta as Record<string, unknown> | undefined;
+                    const content = delta?.content as string | undefined;
+
+                    if (content) {
+                      if (attemptFirstTokenTime === null) {
+                        attemptFirstTokenTime = Date.now();
+                        firstTokenTime = attemptFirstTokenTime;
+                      }
+                      attemptText += content;
+                      gotContent = true;
+
+                      ctrl.enqueue(
+                        encoder.encode(
+                          `data: ${JSON.stringify({ type: "token", content })}\n\n`
+                        )
+                      );
+                    }
+
+                    const chunkUsage = parsed.usage as Record<string, number> | undefined;
+                    if (chunkUsage) {
+                      attemptUsage = {
+                        prompt_tokens: chunkUsage.prompt_tokens ?? attemptUsage.prompt_tokens,
+                        completion_tokens: chunkUsage.completion_tokens ?? attemptUsage.completion_tokens,
+                        total_tokens: chunkUsage.total_tokens ?? attemptUsage.total_tokens,
+                        cost: (parsed.cost as number) ?? attemptUsage.cost,
+                      };
+                    }
+
+                    const streamError = parsed.error as Record<string, unknown> | undefined;
+                    if (streamError) {
+                      const errMsg = (streamError.message as string) ?? "Stream error";
+                      if (!gotContent) {
+                        finalError = sanitizeError(errMsg);
+                        break;
+                      }
+                    }
+                  } catch {
+                    // Skip malformed JSON
+                  }
+                }
+              }
+
+              if (finalError) break;
+            }
+
+            if (finalError) break;
+
+            if (gotContent) {
+              responseText = attemptText;
+              resolvedModelId = attemptResolvedModelId;
+              usage = attemptUsage;
+              break;
+            }
+
+            if (i < modelsToTry.length - 1) {
+              await admin
+                .from("model_responses")
+                .update({ model_id: modelsToTry[i + 1] })
+                .eq("id", responseId);
+              response.model_id = modelsToTry[i + 1];
+            }
+          } catch (err: unknown) {
+            if (err instanceof Error && err.name === "AbortError") {
+              finalError = "Generation cancelled.";
+              break;
+            }
+            const errMsg = err instanceof Error ? err.message : "Network error";
+            if (i < modelsToTry.length - 1) {
+              await admin
+                .from("model_responses")
+                .update({ model_id: modelsToTry[i + 1] })
+                .eq("id", responseId);
+              response.model_id = modelsToTry[i + 1];
+              continue;
+            }
+            finalError = sanitizeError(errMsg);
+            break;
+          }
+        }
+
+        const latencyMs = Date.now() - startTime;
+        const ttftMs = firstTokenTime !== null ? firstTokenTime - startTime : 0;
+
+        if (finalError) {
+          await admin
+            .from("model_responses")
+            .update({
+              response_text: responseText,
+              status: "error",
+              error_message: finalError,
+              latency_ms: latencyMs,
+              ttft_ms: ttftMs,
+              resolved_model_id: resolvedModelId,
+            })
+            .eq("id", responseId);
+
+          await updateRunStatus(runId);
+
           ctrl.enqueue(
             encoder.encode(
-              `data: ${JSON.stringify({ type: "token", content: result!.responseText })}\n\n`
+              `data: ${JSON.stringify({ type: "error", message: finalError })}\n\n`
             )
           );
+        } else {
+          await admin
+            .from("model_responses")
+            .update({
+              response_text: responseText,
+              tokens_input: usage.prompt_tokens,
+              tokens_output: usage.completion_tokens,
+              latency_ms: latencyMs,
+              ttft_ms: ttftMs,
+              cost_usd: usage.cost,
+              resolved_model_id: resolvedModelId,
+              status: "completed",
+            })
+            .eq("id", responseId);
+
+          await updateRunStatus(runId);
+
+          ctrl.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                type: "usage",
+                promptTokens: usage.prompt_tokens,
+                completionTokens: usage.completion_tokens,
+                totalTokens: usage.total_tokens,
+                cost: usage.cost,
+                latencyMs,
+                ttftMs,
+              })}\n\n`
+            )
+          );
+
+          ctrl.enqueue(
+            encoder.encode(`data: ${JSON.stringify({ type: "completed" })}\n\n`)
+          );
         }
-
-        ctrl.enqueue(
-          encoder.encode(
-            `data: ${JSON.stringify({
-              type: "usage",
-              promptTokens: result!.usage.prompt_tokens,
-              completionTokens: result!.usage.completion_tokens,
-              totalTokens: result!.usage.total_tokens,
-              cost: result!.usage.cost,
-              latencyMs,
-              ttftMs: result!.firstTokenTime !== null ? result!.firstTokenTime - startTime : 0,
-            })}\n\n`
-          )
-        );
-
-        ctrl.enqueue(
-          encoder.encode(`data: ${JSON.stringify({ type: "completed" })}\n\n`)
-        );
 
         ctrl.close();
       },
@@ -327,7 +352,7 @@ export async function POST(
     });
   } catch (error) {
     const message =
-      error instanceof Error ? error.message : "Internal server error";
+      error instanceof Error ? "Internal server error" : "Internal server error";
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
@@ -340,7 +365,13 @@ async function updateRunStatus(runId: string) {
     .select("status")
     .eq("run_id", runId);
 
-  if (!responses) return;
+  if (!responses || responses.length === 0) {
+    await admin
+      .from("prompt_runs")
+      .update({ status: "failed" })
+      .eq("id", runId);
+    return;
+  }
 
   const allCompleted = responses.every(
     (r: { status: string }) => r.status === "completed"
@@ -360,7 +391,7 @@ async function updateRunStatus(runId: string) {
   } else if (allCompleted) {
     newStatus = "completed";
   } else {
-    newStatus = "completed";
+    newStatus = "partial";
   }
 
   await admin

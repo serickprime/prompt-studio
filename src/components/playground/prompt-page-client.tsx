@@ -61,7 +61,7 @@ export function PromptPageClient({ prompt, version }: PromptPageClientProps) {
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-1 rounded-md bg-muted p-0.5">
+      <div className="flex gap-1 rounded-md bg-muted p-0.5 overflow-x-auto">
         <TabButton
           active={activeTab === "editor"}
           onClick={() => setActiveTab("editor")}

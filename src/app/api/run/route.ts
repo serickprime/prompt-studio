@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { getDecryptedApiKey } from "@/lib/secrets/actions";
 import { getFreeModels } from "@/lib/openrouter/models";
 import { substituteVariables } from "@/lib/prompts/variables";
@@ -110,6 +111,7 @@ export async function POST(request: Request) {
     }
 
     // Create prompt_run
+    const admin = createAdminClient();
     const { data: run, error: runError } = await supabase
       .from("prompt_runs")
       .insert({
@@ -146,6 +148,18 @@ export async function POST(request: Request) {
       if (!mrError && mr) {
         responses.push({ responseId: mr.id, modelId });
       }
+    }
+
+    if (responses.length === 0) {
+      await admin
+        .from("prompt_runs")
+        .update({ status: "failed" })
+        .eq("id", run.id);
+
+      return NextResponse.json(
+        { error: "Failed to create model responses. Please try again." },
+        { status: 500 }
+      );
     }
 
     return NextResponse.json({

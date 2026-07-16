@@ -51,19 +51,19 @@ export function PromptList({ prompts }: PromptListProps) {
           href={`/prompts/${p.id}`}
           className="group flex items-center justify-between rounded-md border border-border px-3 py-2.5 text-sm transition-colors hover:bg-muted/50"
         >
-          <div className="flex flex-col gap-0.5 min-w-0 flex-1">
+          <div className="flex flex-col gap-0.5 min-w-0 flex-1 mr-2">
             <span className="font-medium truncate">{p.title}</span>
             {p.description && (
-              <span className="text-xs text-muted-foreground truncate">
+              <span className="text-xs text-muted-foreground truncate hidden sm:block">
                 {p.description}
               </span>
             )}
           </div>
-          <div className="flex items-center gap-3 ml-3 shrink-0">
-            <span className="text-[10px] text-muted-foreground font-mono">
+          <div className="flex items-center gap-2 sm:gap-3 ml-2 shrink-0">
+            <span className="text-[10px] text-muted-foreground font-mono hidden sm:inline">
               v{p.versionCount}
             </span>
-            <span className="text-[10px] text-muted-foreground">
+            <span className="text-[10px] text-muted-foreground hidden sm:inline">
               {new Date(p.updated_at).toLocaleDateString()}
             </span>
             <button

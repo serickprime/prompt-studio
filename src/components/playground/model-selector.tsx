@@ -161,7 +161,7 @@ export function ModelSelector({ selected, onChange }: ModelSelectorProps) {
         onChange={(e) => setSearch(e.target.value)}
         className="h-8 text-xs"
       />
-      <div className="flex flex-col gap-0.5 max-h-[240px] overflow-y-auto">
+      <div className="flex flex-col gap-0.5 max-h-[200px] sm:max-h-[240px] overflow-y-auto">
         {filtered.map((model) => {
           const isSelected = selected.includes(model.id);
           const isDisabled = !isSelected && selected.length >= 4;
