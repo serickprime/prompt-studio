@@ -219,7 +219,13 @@ export function ModelSelector({ selected, onChange }: ModelSelectorProps) {
             </label>
           );
         })}
-        {filtered.length === 0 && (
+        {filtered.length === 0 && models.length === 0 && (
+          <p className="text-xs text-destructive py-2">
+            OpenRouter returned no compatible models. Check the API response
+            format.
+          </p>
+        )}
+        {filtered.length === 0 && models.length > 0 && (
           <p className="text-xs text-muted-foreground py-2">
             No models match your search
           </p>
