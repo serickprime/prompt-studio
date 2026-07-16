@@ -36,6 +36,7 @@ interface PromptVersion {
 interface PlaygroundClientProps {
   prompt: Prompt;
   version: PromptVersion | null;
+  onRunComplete?: () => void;
 }
 
 interface ResponseState {
@@ -53,7 +54,7 @@ interface ResponseState {
 
 type ModelMode = "auto_free" | "manual";
 
-export function PlaygroundClient({ prompt, version }: PlaygroundClientProps) {
+export function PlaygroundClient({ prompt, version, onRunComplete }: PlaygroundClientProps) {
   const router = useRouter();
   const [systemPrompt, setSystemPrompt] = useState(version?.system_prompt ?? "");
   const [userPrompt, setUserPrompt] = useState(version?.user_prompt ?? "");
@@ -381,6 +382,7 @@ export function PlaygroundClient({ prompt, version }: PlaygroundClientProps) {
     } finally {
       setRunning(false);
       abortControllersRef.current = [];
+      onRunComplete?.();
     }
   }
 

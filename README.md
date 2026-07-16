@@ -11,7 +11,10 @@ AI prompt testing and multi-model comparison studio. Write prompts, inject varia
 - **Metrics** — TTFT, latency, token counts, estimated cost
 - **Fallback** — if a free model returns empty, automatically retries the next one
 - **Encryption** — API keys stored AES-256-GCM, never exposed to the browser
-- **Versioning** — every save creates a new prompt version
+- **Versioning** — every save creates a new version if content changed
+- **History** — browse past runs with expandable model responses
+- **Version Comparison** — word-level diff between any two versions
+- **Restore** — restore a previous version as a new version (non-destructive)
 - **Dark UI** — command-center aesthetic, zinc palette, indigo accent
 
 ## Tech Stack
@@ -101,7 +104,7 @@ src/
     (app)/          # dashboard, playground, settings
     api/            # /run, /models, streaming endpoints
   components/
-    playground/     # model selector, response panels, editors
+    playground/     # model selector, response panels, editors, history, versions, diff
     prompts/        # prompt create/edit form
     ui/             # shadcn primitives
   lib/
@@ -116,5 +119,5 @@ db/
 
 ## Status
 
-MVP — functional prompt creation, variable injection, auto-free and manual model selection, streaming responses, and metrics. Single-user scope, no team features.
+MVP with full prompt lifecycle: create, edit, version, run, compare, restore. Includes Auto Free and Manual model selection, streaming, metrics, and run history. Single-user scope, no team features.
 

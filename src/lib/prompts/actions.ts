@@ -119,7 +119,6 @@ export async function createPromptWithVersion(input: CreatePromptWithVersionInpu
 
   const data = parsed.data;
 
-  // Atomic: PostgreSQL transaction via RPC. auth.uid() inside SQL — user_id never from client.
   const { data: promptId, error } = await supabase.rpc("create_prompt_with_version", {
     p_title: data.title,
     p_description: data.description || null,
@@ -140,6 +139,37 @@ export async function createPromptWithVersion(input: CreatePromptWithVersionInpu
   return { error: null, promptId: promptId as string };
 }
 
+function versionsAreEqual(
+  a: {
+    system_prompt: string | null;
+    user_prompt: string;
+    variables: unknown;
+    selected_models: unknown;
+    model_mode: string;
+    temperature: number;
+    max_tokens: number;
+  },
+  b: {
+    system_prompt: string | null;
+    user_prompt: string;
+    variables: unknown;
+    selected_models: unknown;
+    model_mode: string;
+    temperature: number;
+    max_tokens: number;
+  }
+): boolean {
+  return (
+    (a.system_prompt ?? "") === (b.system_prompt ?? "") &&
+    a.user_prompt === b.user_prompt &&
+    JSON.stringify(a.variables) === JSON.stringify(b.variables) &&
+    JSON.stringify(a.selected_models) === JSON.stringify(b.selected_models) &&
+    a.model_mode === b.model_mode &&
+    a.temperature === b.temperature &&
+    a.max_tokens === b.max_tokens
+  );
+}
+
 export async function savePromptVersion(input: SavePromptVersionInput) {
   const parsed = savePromptVersionSchema.safeParse(input);
   if (!parsed.success) {
@@ -156,7 +186,6 @@ export async function savePromptVersion(input: SavePromptVersionInput) {
   if (!user)
     return { error: { _form: ["Not authenticated"] }, versionId: null };
 
-  // Verify the prompt belongs to this user
   const { data: prompt } = await supabase
     .from("prompts")
     .select("id")
@@ -167,15 +196,31 @@ export async function savePromptVersion(input: SavePromptVersionInput) {
   if (!prompt)
     return { error: { _form: ["Prompt not found"] }, versionId: null };
 
-  // Get next version number
+  // Get current latest version to compare
   const { data: existing } = await supabase
     .from("prompt_versions")
-    .select("version_number")
+    .select("*")
     .eq("prompt_id", parsed.data.promptId)
     .order("version_number", { ascending: false })
-    .limit(1);
+    .limit(1)
+    .single();
 
-  const nextVersion = (existing?.[0]?.version_number ?? 0) + 1;
+  if (existing) {
+    const incoming = {
+      system_prompt: parsed.data.systemPrompt || null,
+      user_prompt: parsed.data.userPrompt,
+      variables: parsed.data.variables,
+      selected_models: parsed.data.selectedModels,
+      model_mode: parsed.data.modelMode,
+      temperature: parsed.data.temperature,
+      max_tokens: parsed.data.maxTokens,
+    };
+    if (versionsAreEqual(existing, incoming)) {
+      return { error: null, versionId: existing.id };
+    }
+  }
+
+  const nextVersion = (existing?.version_number ?? 0) + 1;
 
   const { data: version, error } = await supabase
     .from("prompt_versions")
@@ -195,7 +240,6 @@ export async function savePromptVersion(input: SavePromptVersionInput) {
 
   if (error) return { error: { _form: [error.message] }, versionId: null };
 
-  // Touch the prompt's updated_at
   await supabase
     .from("prompts")
     .update({ updated_at: new Date().toISOString() })
@@ -223,4 +267,135 @@ export async function deletePrompt(promptId: string) {
 
   revalidatePath("/dashboard");
   return { error: null };
+}
+
+// ── History & Versions ──────────────────────────────────────────
+
+export async function listPromptRuns(promptId: string, offset = 0) {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { error: "Not authenticated", runs: [], total: 0 };
+
+  const { data: prompt } = await supabase
+    .from("prompts")
+    .select("id")
+    .eq("id", promptId)
+    .eq("user_id", user.id)
+    .single();
+
+  if (!prompt) return { error: "Prompt not found", runs: [], total: 0 };
+
+  const { count } = await supabase
+    .from("prompt_runs")
+    .select("*", { count: "exact", head: true })
+    .eq("prompt_id", promptId);
+
+  const { data: runs, error } = await supabase
+    .from("prompt_runs")
+    .select(`
+      *,
+      model_responses (*),
+      prompt_versions!inner(version_number, model_mode, temperature, max_tokens)
+    `)
+    .eq("prompt_id", promptId)
+    .order("created_at", { ascending: false })
+    .range(offset, offset + 19);
+
+  if (error) return { error: error.message, runs: [], total: count ?? 0 };
+
+  return { error: null, runs: runs ?? [], total: count ?? 0 };
+}
+
+export async function listPromptVersions(promptId: string) {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { error: "Not authenticated", versions: [] };
+
+  const { data: prompt } = await supabase
+    .from("prompts")
+    .select("id")
+    .eq("id", promptId)
+    .eq("user_id", user.id)
+    .single();
+
+  if (!prompt) return { error: "Prompt not found", versions: [] };
+
+  const { data: versions, error } = await supabase
+    .from("prompt_versions")
+    .select("*")
+    .eq("prompt_id", promptId)
+    .order("version_number", { ascending: false });
+
+  if (error) return { error: error.message, versions: [] };
+
+  return { error: null, versions: versions ?? [] };
+}
+
+export async function restorePromptVersion(
+  promptId: string,
+  versionId: string
+) {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { error: "Not authenticated", versionId: null };
+
+  const { data: prompt } = await supabase
+    .from("prompts")
+    .select("id")
+    .eq("id", promptId)
+    .eq("user_id", user.id)
+    .single();
+
+  if (!prompt) return { error: "Prompt not found", versionId: null };
+
+  const { data: source } = await supabase
+    .from("prompt_versions")
+    .select("*")
+    .eq("id", versionId)
+    .eq("prompt_id", promptId)
+    .single();
+
+  if (!source) return { error: "Version not found", versionId: null };
+
+  const { data: existing } = await supabase
+    .from("prompt_versions")
+    .select("version_number")
+    .eq("prompt_id", promptId)
+    .order("version_number", { ascending: false })
+    .limit(1);
+
+  const nextVersion = (existing?.[0]?.version_number ?? 0) + 1;
+
+  const { data: restored, error } = await supabase
+    .from("prompt_versions")
+    .insert({
+      prompt_id: promptId,
+      version_number: nextVersion,
+      system_prompt: source.system_prompt,
+      user_prompt: source.user_prompt,
+      variables: source.variables,
+      selected_models: source.selected_models,
+      model_mode: source.model_mode,
+      temperature: source.temperature,
+      max_tokens: source.max_tokens,
+    })
+    .select("id")
+    .single();
+
+  if (error) return { error: error.message, versionId: null };
+
+  await supabase
+    .from("prompts")
+    .update({ updated_at: new Date().toISOString() })
+    .eq("id", promptId);
+
+  revalidatePath("/dashboard");
+  revalidatePath(`/prompts/${promptId}`);
+  return { error: null, versionId: restored.id };
 }
